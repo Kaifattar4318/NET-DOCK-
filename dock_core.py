@@ -204,49 +204,73 @@ def box_blind(clean_pdb, pad=5.0, max_size=120.0):
 
 
 # ───────────── preparation (Open Babel) and docking (Vina) ─────────────
-def _pybel():
+def _ob():
+    """Use Open Babel's core API directly. (Its pybel wrapper can crash on import in some builds.)"""
     try:
-        from openbabel import pybel
-        return pybel
-    except ImportError as e:
-        raise DockError("Open Babel is not installed (pip package 'openbabel-wheel').") from e
+        from openbabel import openbabel as ob
+        return ob
+    except Exception as e:  # noqa: BLE001
+        raise DockError(f"Open Babel could not be loaded ({e.__class__.__name__}: {e}). "
+                        "Check that 'openbabel-wheel' installed and the app uses Python 3.11.") from e
+
+
+def _add_gasteiger(ob, mol):
+    model = ob.OBChargeModel.FindType("gasteiger")
+    if model is None or not model.ComputeCharges(mol):
+        raise DockError("Open Babel could not compute Gasteiger charges.")
 
 
 def receptor_to_pdbqt(clean_pdb):
-    pybel = _pybel()
-    with tempfile.TemporaryDirectory() as d:
-        src, dst = f"{d}/rec.pdb", f"{d}/rec.pdbqt"
-        open(src, "w").write(clean_pdb)
-        try:
-            mol = next(pybel.readfile("pdb", src))
-            mol.addh()
-            mol.calccharges("gasteiger")
-            mol.write("pdbqt", dst, overwrite=True, opt={"r": None})
-            txt = open(dst).read()
-        except Exception as e:  # noqa: BLE001
-            raise DockError(f"Receptor preparation failed: {e}") from e
+    ob = _ob()
+    try:
+        conv = ob.OBConversion()
+        if not (conv.SetInFormat("pdb") and conv.SetOutFormat("pdbqt")):
+            raise DockError("Open Babel has no PDB/PDBQT format support in this build.")
+        conv.AddOption("r", conv.OUTOPTIONS)  # rigid receptor: no torsion tree
+        mol = ob.OBMol()
+        if not conv.ReadString(mol, clean_pdb):
+            raise DockError("Open Babel could not read the cleaned PDB.")
+        mol.AddHydrogens(False, True, 7.4)
+        _add_gasteiger(ob, mol)
+        txt = conv.WriteString(mol)
+    except DockError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise DockError(f"Receptor preparation failed: {e}") from e
     if "ATOM" not in txt:
         raise DockError("Receptor preparation produced no atoms.")
     return txt
 
 
 def ligand_to_pdbqt(smiles=None, sdf_text=None):
-    pybel = _pybel()
+    ob = _ob()
     try:
+        conv = ob.OBConversion()
+        mol = ob.OBMol()
         if sdf_text:
-            mol = pybel.readstring("sdf", sdf_text)
-            if mol.dim != 3:
-                mol.make3D()
+            conv.SetInFormat("sdf")
+            if not conv.ReadString(mol, sdf_text):
+                raise DockError("Open Babel could not read the SDF.")
+            needs_3d = mol.GetDimension() != 3
         elif smiles:
+            conv.SetInFormat("smi")
             smi = max(smiles.strip().split("."), key=len)  # largest fragment, drops counter-ions
-            mol = pybel.readstring("smi", smi)
-            mol.addh()
-            mol.make3D(forcefield="mmff94", steps=500)
+            if not conv.ReadString(mol, smi):
+                raise DockError("Open Babel could not read the SMILES.")
+            needs_3d = True
         else:
             raise DockError("Provide a SMILES string or an SDF file.")
-        mol.addh()
-        mol.calccharges("gasteiger")
-        txt = mol.write("pdbqt")
+        if needs_3d:
+            ob.OBBuilder().Build(mol)
+        mol.AddHydrogens(False, True, 7.4)
+        if needs_3d:
+            ff = ob.OBForceField.FindForceField("mmff94") or ob.OBForceField.FindForceField("uff")
+            if ff is not None and ff.Setup(mol):
+                ff.ConjugateGradients(500)
+                ff.GetCoordinates(mol)
+        _add_gasteiger(ob, mol)
+        conv.SetOutFormat("pdbqt")
+        txt = conv.WriteString(mol)
     except DockError:
         raise
     except Exception as e:  # noqa: BLE001
