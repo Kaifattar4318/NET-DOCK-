@@ -33,6 +33,9 @@ with st.sidebar:
         S["res"] = st.slider("Max resolution (Å)", 1.0, 3.5, 2.5, 0.1)
         S["y0"], S["y1"] = st.slider("Release year", 2000, 2026, (2020, 2026))
         S["needlig"] = st.checkbox("Only entries with a bound ligand", True)
+    with st.expander("🔧 Open Babel check"):
+        if st.button("Run check"):
+            st.json(D.ob_diagnostics())
     st.caption(f"Session date: {date.today().isoformat()}")
 
 st.markdown("# 🧪 NetPharm Dock")

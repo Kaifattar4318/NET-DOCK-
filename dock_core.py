@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import tempfile
 import zipfile
@@ -214,6 +215,36 @@ def _ob():
                         "Check that 'openbabel-wheel' installed and the app uses Python 3.11.") from e
 
 
+def _format_list(conv, kind):
+    vec = conv.GetSupportedInputFormat() if kind == "in" else conv.GetSupportedOutputFormat()
+    return [str(x) for x in vec]
+
+
+def _read(ob, fmt, text):
+    """Read one molecule; tries the in-memory reader, then a temporary file."""
+    conv = ob.OBConversion()
+    if not conv.SetInFormat(fmt):
+        have = [x.split()[0] for x in _format_list(conv, "in") if x.strip()][:12]
+        raise DockError(f"This Open Babel build does not offer the '{fmt}' format (formats seen: {have}). "
+                        "Use the Open Babel check in the sidebar and send me the result.")
+    mol = ob.OBMol()
+    if conv.ReadString(mol, text) and mol.NumAtoms() > 0:
+        return mol
+    with tempfile.NamedTemporaryFile("w", suffix="." + fmt, delete=False) as f:
+        f.write(text)
+    mol = ob.OBMol()
+    if conv.ReadFile(mol, f.name) and mol.NumAtoms() > 0:
+        return mol
+    raise DockError(f"Open Babel could not read the {fmt.upper()} input (it begins: {text[:60]!r}).")
+
+
+def _norm_sdf(text):
+    t = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "$$$$" not in t and "M  END" in t:
+        t = t.rstrip("\n") + "\n$$$$\n"
+    return t if t.endswith("\n") else t + "\n"
+
+
 def _add_gasteiger(ob, mol):
     model = ob.OBChargeModel.FindType("gasteiger")
     if model is None or not model.ComputeCharges(mol):
@@ -223,16 +254,14 @@ def _add_gasteiger(ob, mol):
 def receptor_to_pdbqt(clean_pdb):
     ob = _ob()
     try:
-        conv = ob.OBConversion()
-        if not (conv.SetInFormat("pdb") and conv.SetOutFormat("pdbqt")):
-            raise DockError("Open Babel has no PDB/PDBQT format support in this build.")
-        conv.AddOption("r", conv.OUTOPTIONS)  # rigid receptor: no torsion tree
-        mol = ob.OBMol()
-        if not conv.ReadString(mol, clean_pdb):
-            raise DockError("Open Babel could not read the cleaned PDB.")
+        mol = _read(ob, "pdb", clean_pdb)
         mol.AddHydrogens(False, True, 7.4)
         _add_gasteiger(ob, mol)
-        txt = conv.WriteString(mol)
+        w = ob.OBConversion()
+        if not w.SetOutFormat("pdbqt"):
+            raise DockError("This Open Babel build cannot write PDBQT.")
+        w.AddOption("r", w.OUTOPTIONS)  # rigid receptor: no torsion tree
+        txt = w.WriteString(mol)
     except DockError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -245,18 +274,12 @@ def receptor_to_pdbqt(clean_pdb):
 def ligand_to_pdbqt(smiles=None, sdf_text=None):
     ob = _ob()
     try:
-        conv = ob.OBConversion()
-        mol = ob.OBMol()
         if sdf_text:
-            conv.SetInFormat("sdf")
-            if not conv.ReadString(mol, sdf_text):
-                raise DockError("Open Babel could not read the SDF.")
+            mol = _read(ob, "sdf", _norm_sdf(sdf_text))
             needs_3d = mol.GetDimension() != 3
-        elif smiles:
-            conv.SetInFormat("smi")
-            smi = max(smiles.strip().split("."), key=len)  # largest fragment, drops counter-ions
-            if not conv.ReadString(mol, smi):
-                raise DockError("Open Babel could not read the SMILES.")
+        elif smiles and smiles.strip():
+            smi = max(smiles.strip().split("."), key=len).split()[0]  # largest fragment, no title
+            mol = _read(ob, "smi", smi)
             needs_3d = True
         else:
             raise DockError("Provide a SMILES string or an SDF file.")
@@ -269,8 +292,10 @@ def ligand_to_pdbqt(smiles=None, sdf_text=None):
                 ff.ConjugateGradients(500)
                 ff.GetCoordinates(mol)
         _add_gasteiger(ob, mol)
-        conv.SetOutFormat("pdbqt")
-        txt = conv.WriteString(mol)
+        w = ob.OBConversion()
+        if not w.SetOutFormat("pdbqt"):
+            raise DockError("This Open Babel build cannot write PDBQT.")
+        txt = w.WriteString(mol)
     except DockError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -279,6 +304,38 @@ def ligand_to_pdbqt(smiles=None, sdf_text=None):
         raise DockError("Ligand preparation produced no torsion tree; check the structure.")
     tors = re.search(r"TORSDOF\s+(\d+)", txt)
     return txt, int(tors.group(1)) if tors else None
+
+
+def ob_diagnostics():
+    """Report what this Open Babel build can do, so problems can be pinpointed."""
+    try:
+        from openbabel import openbabel as ob
+    except Exception as e:  # noqa: BLE001
+        return {"import": f"FAILED - {e.__class__.__name__}: {e}"}
+    info = {"import": "ok"}
+    try:
+        info["version"] = ob.OBReleaseVersion()
+    except Exception as e:  # noqa: BLE001
+        info["version"] = f"unknown ({e})"
+    info["BABEL_LIBDIR"] = os.environ.get("BABEL_LIBDIR", "(not set)")
+    info["BABEL_DATADIR"] = os.environ.get("BABEL_DATADIR", "(not set)")
+    try:
+        conv = ob.OBConversion()
+        ins, outs = _format_list(conv, "in"), _format_list(conv, "out")
+        in_names, out_names = {x.split()[0] for x in ins if x.strip()}, {x.split()[0] for x in outs if x.strip()}
+        info["input formats"], info["output formats"] = len(ins), len(outs)
+        for f in ("smi", "sdf", "pdb"):
+            info[f"reads {f}"] = f in in_names
+        info["writes pdbqt"] = "pdbqt" in out_names
+        info["odd format entries (no ' -- ')"] = [x for x in ins + outs if " -- " not in x][:5]
+    except Exception as e:  # noqa: BLE001
+        info["format list"] = f"FAILED - {e}"
+    try:
+        ligand_to_pdbqt("CCO")
+        info["test: ethanol SMILES -> PDBQT"] = "ok"
+    except DockError as e:
+        info["test: ethanol SMILES -> PDBQT"] = f"FAILED - {e}"
+    return info
 
 
 def vina_version():
