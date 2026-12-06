@@ -1,0 +1,7 @@
+streamlit>=1.50
+numpy>=1.23,<2.0
+pandas
+requests
+openpyxl
+vina
+openbabel-wheel
