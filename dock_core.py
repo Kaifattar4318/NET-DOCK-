@@ -10,6 +10,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import zipfile
 from datetime import date
@@ -205,37 +207,22 @@ def box_blind(clean_pdb, pad=5.0, max_size=120.0):
 
 
 # ───────────── preparation (Open Babel) and docking (Vina) ─────────────
-def _ob():
-    """Use Open Babel's core API directly. (Its pybel wrapper can crash on import in some builds.)"""
+_NO_OBABEL = ("The 'obabel' program is not installed. Add a file named packages.txt containing the single word "
+              "'openbabel' to the repo root, commit, then reboot the app.")
+
+
+def _obabel():
+    exe = shutil.which("obabel")
+    if not exe:
+        raise DockError(_NO_OBABEL)
+    return exe
+
+
+def _run_obabel(args, workdir):
     try:
-        from openbabel import openbabel as ob
-        return ob
-    except Exception as e:  # noqa: BLE001
-        raise DockError(f"Open Babel could not be loaded ({e.__class__.__name__}: {e}). "
-                        "Check that 'openbabel-wheel' installed and the app uses Python 3.11.") from e
-
-
-def _format_list(conv, kind):
-    vec = conv.GetSupportedInputFormat() if kind == "in" else conv.GetSupportedOutputFormat()
-    return [str(x) for x in vec]
-
-
-def _read(ob, fmt, text):
-    """Read one molecule; tries the in-memory reader, then a temporary file."""
-    conv = ob.OBConversion()
-    if not conv.SetInFormat(fmt):
-        have = [x.split()[0] for x in _format_list(conv, "in") if x.strip()][:12]
-        raise DockError(f"This Open Babel build does not offer the '{fmt}' format (formats seen: {have}). "
-                        "Use the Open Babel check in the sidebar and send me the result.")
-    mol = ob.OBMol()
-    if conv.ReadString(mol, text) and mol.NumAtoms() > 0:
-        return mol
-    with tempfile.NamedTemporaryFile("w", suffix="." + fmt, delete=False) as f:
-        f.write(text)
-    mol = ob.OBMol()
-    if conv.ReadFile(mol, f.name) and mol.NumAtoms() > 0:
-        return mol
-    raise DockError(f"Open Babel could not read the {fmt.upper()} input (it begins: {text[:60]!r}).")
+        return subprocess.run([_obabel(), *args], cwd=workdir, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired as e:
+        raise DockError("Open Babel timed out.") from e
 
 
 def _norm_sdf(text):
@@ -245,91 +232,55 @@ def _norm_sdf(text):
     return t if t.endswith("\n") else t + "\n"
 
 
-def _add_gasteiger(ob, mol):
-    model = ob.OBChargeModel.FindType("gasteiger")
-    if model is None or not model.ComputeCharges(mol):
-        raise DockError("Open Babel could not compute Gasteiger charges.")
-
-
 def receptor_to_pdbqt(clean_pdb):
-    ob = _ob()
-    try:
-        mol = _read(ob, "pdb", clean_pdb)
-        mol.AddHydrogens(False, True, 7.4)
-        _add_gasteiger(ob, mol)
-        w = ob.OBConversion()
-        if not w.SetOutFormat("pdbqt"):
-            raise DockError("This Open Babel build cannot write PDBQT.")
-        w.AddOption("r", w.OUTOPTIONS)  # rigid receptor: no torsion tree
-        txt = w.WriteString(mol)
-    except DockError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        raise DockError(f"Receptor preparation failed: {e}") from e
+    """Cleaned protein PDB -> rigid receptor PDBQT (hydrogens at pH 7.4, Gasteiger charges)."""
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "rec.pdb"), os.path.join(d, "rec.pdbqt")
+        with open(src, "w") as f:
+            f.write(clean_pdb)
+        r = _run_obabel(["-ipdb", src, "-opdbqt", "-O", out, "-p", "7.4", "--partialcharge", "gasteiger", "-xr"], d)
+        txt = open(out).read() if os.path.exists(out) else ""
     if "ATOM" not in txt:
-        raise DockError("Receptor preparation produced no atoms.")
+        raise DockError(f"Receptor preparation failed: {(r.stderr or r.stdout).strip()[:300] or 'no output'}")
     return txt
 
 
 def ligand_to_pdbqt(smiles=None, sdf_text=None):
-    ob = _ob()
-    try:
+    """SMILES or SDF -> ligand PDBQT with a torsion tree. Returns (pdbqt_text, torsions)."""
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "lig.pdbqt")
         if sdf_text:
-            mol = _read(ob, "sdf", _norm_sdf(sdf_text))
-            needs_3d = mol.GetDimension() != 3
+            t = _norm_sdf(sdf_text)
+            src = os.path.join(d, "lig.sdf")
+            with open(src, "w") as f:
+                f.write(t)
+            lines = t.splitlines()
+            args = ["-isdf", src, "-f", "1", "-l", "1", "-opdbqt", "-O", out, "-h", "--partialcharge", "gasteiger"]
+            if not (len(lines) > 1 and lines[1][20:22] == "3D"):
+                args.append("--gen3d")
         elif smiles and smiles.strip():
             smi = max(smiles.strip().split("."), key=len).split()[0]  # largest fragment, no title
-            mol = _read(ob, "smi", smi)
-            needs_3d = True
+            args = [f"-:{smi}", "-opdbqt", "-O", out, "--gen3d", "-h", "--partialcharge", "gasteiger"]
         else:
             raise DockError("Provide a SMILES string or an SDF file.")
-        if needs_3d:
-            ob.OBBuilder().Build(mol)
-        mol.AddHydrogens(False, True, 7.4)
-        if needs_3d:
-            ff = ob.OBForceField.FindForceField("mmff94") or ob.OBForceField.FindForceField("uff")
-            if ff is not None and ff.Setup(mol):
-                ff.ConjugateGradients(500)
-                ff.GetCoordinates(mol)
-        _add_gasteiger(ob, mol)
-        w = ob.OBConversion()
-        if not w.SetOutFormat("pdbqt"):
-            raise DockError("This Open Babel build cannot write PDBQT.")
-        txt = w.WriteString(mol)
-    except DockError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        raise DockError(f"Ligand preparation failed: {e}") from e
+        r = _run_obabel(args, d)
+        txt = open(out).read() if os.path.exists(out) else ""
     if "ROOT" not in txt:
-        raise DockError("Ligand preparation produced no torsion tree; check the structure.")
+        raise DockError(f"Ligand preparation failed: {(r.stderr or r.stdout).strip()[:300] or 'no output'}")
     tors = re.search(r"TORSDOF\s+(\d+)", txt)
     return txt, int(tors.group(1)) if tors else None
 
 
 def ob_diagnostics():
-    """Report what this Open Babel build can do, so problems can be pinpointed."""
+    """Report whether the Open Babel program works on this server."""
+    exe = shutil.which("obabel")
+    info = {"obabel program": exe or "NOT FOUND - add packages.txt (contents: openbabel) to the repo root"}
+    if not exe:
+        return info
     try:
-        from openbabel import openbabel as ob
-    except Exception as e:  # noqa: BLE001
-        return {"import": f"FAILED - {e.__class__.__name__}: {e}"}
-    info = {"import": "ok"}
-    try:
-        info["version"] = ob.OBReleaseVersion()
+        info["version"] = subprocess.run([exe, "-V"], capture_output=True, text=True, timeout=30).stdout.strip()
     except Exception as e:  # noqa: BLE001
         info["version"] = f"unknown ({e})"
-    info["BABEL_LIBDIR"] = os.environ.get("BABEL_LIBDIR", "(not set)")
-    info["BABEL_DATADIR"] = os.environ.get("BABEL_DATADIR", "(not set)")
-    try:
-        conv = ob.OBConversion()
-        ins, outs = _format_list(conv, "in"), _format_list(conv, "out")
-        in_names, out_names = {x.split()[0] for x in ins if x.strip()}, {x.split()[0] for x in outs if x.strip()}
-        info["input formats"], info["output formats"] = len(ins), len(outs)
-        for f in ("smi", "sdf", "pdb"):
-            info[f"reads {f}"] = f in in_names
-        info["writes pdbqt"] = "pdbqt" in out_names
-        info["odd format entries (no ' -- ')"] = [x for x in ins + outs if " -- " not in x][:5]
-    except Exception as e:  # noqa: BLE001
-        info["format list"] = f"FAILED - {e}"
     try:
         ligand_to_pdbqt("CCO")
         info["test: ethanol SMILES -> PDBQT"] = "ok"
